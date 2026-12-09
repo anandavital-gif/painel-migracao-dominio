@@ -5,9 +5,15 @@
  * Arquitetura (decisão de 23/07/2026): a fonte da verdade é uma planilha
  * Google Sheets ("Controle de Migração..."), publicada na web como CSV.
  * Este painel só LÊ essa planilha (fetch do CSV publicado) e renderiza
- * KPIs, gráficos por departamento, quadro Kanban e tabela completa —
- * ele não escreve nada de volta. Quem for mudar a fase de um cliente edita
- * direto na planilha (link "Editar na planilha" em cada card); o histórico
+ * a visão executiva (semáforo, as 3 frentes, KPIs, riscos e fases) —
+ * ele não escreve nada de volta.
+ *
+ * Escopo (09/12/2026): somente Contabilidade, Fiscal e Departamento
+ * Pessoal. Onvio/Kolossus e o quadro de controle de fase por cliente
+ * (Kanban/Tabela/detalhe) foram retirados para focar a leitura gerencial.
+ *
+ * Quem for mudar a fase de um cliente edita
+ * direto na planilha (botão "Abrir planilha" no cabeçalho); o histórico
  * de alterações vira o Histórico de versões nativo do Google Sheets, não
  * um campo manual aqui.
  *
@@ -23,9 +29,14 @@
     "Testes/Homologação", "Go-live", "Estabilização",
   ];
   const FASE_NAO_APLICAVEL = "Não Aplicável";
+  // Escopo do painel: SOMENTE as 3 frentes abaixo (decisão da Ananda em
+  // 09/12/2026). Onvio Processos e Kolossus Auditor saíram do painel: as
+  // linhas deles podem continuar existindo na planilha, mas são ignoradas
+  // na leitura (ver transformRows), então não entram em cards, filtros,
+  // gráficos, KPIs, progresso nem no status do cliente (clienteStatus).
+  // Para trazer algum de volta, basta incluí-lo nesta lista.
   const DEPARTAMENTOS = [
-    "Fiscal", "Contabilidade", "Departamento Pessoal",
-    "Onvio Processos", "Kolossus Auditor",
+    "Contabilidade", "Fiscal", "Departamento Pessoal",
   ];
   const PRIORIDADES = ["Alta", "Média", "Baixa"];
   // "Isenta/Imune" adicionada em 13/08/2026 — achada pelo Auditor de
@@ -40,11 +51,11 @@
   // lista ao importar um .xlsx, e a coluna "Departamento" nunca teve
   // dropdown — se alguém digitar o valor em vez de selecionar da lista
   // (ex.: "Go-Live" com L maiúsculo, "alta" minúsculo, um espaço sobrando,
-  // "kolossus auditor" sem maiúsculas), o texto da célula deixa de bater
+  // "departamento pessoal" sem maiúsculas), o texto da célula deixa de bater
   // exatamente com a lista canônica que o painel espera. Pra Fase Atual
   // isso é o pior caso: o cálculo de progresso trata como fase
   // desconhecida e conta como 0%, mesmo a pessoa achando que marcou
-  // "Go-live" (foi a causa real do bug do Kolossus Auditor travado). Pra
+  // "Go-live" (já causou um bug real de departamento "travado" em 0%). Pra
   // Departamento/Prioridade/Regime o efeito é mais sutil — o valor aparece
   // certo na tela, mas não bate com os filtros/abas (ex.: um cliente com
   // Prioridade "alta" simplesmente não aparece ao filtrar por "Alta").
@@ -87,11 +98,7 @@
       prioridade: "",
       status: "",
     },
-    view: "kanban",     // 'kanban' | 'tabela'
-    chartView: "barras", // 'barras' | 'pizza'
-    boardCollapsed: false, // minimiza o Kanban/Tabela sem perder filtros e gráficos acima
-    tableSort: { col: "nome", dir: 1 },
-    detail: null,        // { clienteId, dep } aberto no modal (somente leitura)
+    chartView: "resumo", // 'resumo' | 'barras' | 'pizza'
   };
 
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -162,8 +169,6 @@
     if (dep === "Fiscal") return "var(--dep-fiscal)";
     if (dep === "Contabilidade") return "var(--dep-contabilidade)";
     if (dep === "Departamento Pessoal") return "var(--dep-dp)";
-    if (dep === "Onvio Processos") return "var(--dep-onvio)";
-    if (dep === "Kolossus Auditor") return "var(--dep-kolossus)";
     return "var(--text-muted)";
   }
 
@@ -219,6 +224,34 @@
       .map((r) => Object.fromEntries(headers.map((h, i) => [h, (r[i] ?? "").trim()])));
   }
 
+  // LGPD (defesa em profundidade): CPF, CAEPF e CEI já deveriam chegar
+  // mascarados da planilha, mas se alguma célula vier com o número cheio o
+  // painel mascara antes de exibir/exportar. Só um CNPJ VÁLIDO (dígitos
+  // verificadores conferidos) é mostrado — e formatado 00.000.000/0000-00.
+  // Por que checar o DV: o CAEPF também tem 14 dígitos, então só o tamanho
+  // não distingue CAEPF de CNPJ.
+  function cnpjValido(d) {
+    if (!/^\d{14}$/.test(d) || /^(\d)\1{13}$/.test(d)) return false;
+    const calc = (base) => {
+      const pesos = base.length === 12 ? [5,4,3,2,9,8,7,6,5,4,3,2] : [6,5,4,3,2,9,8,7,6,5,4,3,2];
+      const soma = base.split("").reduce((s, n, i) => s + Number(n) * pesos[i], 0);
+      const r = soma % 11;
+      return r < 2 ? 0 : 11 - r;
+    };
+    const d1 = calc(d.slice(0, 12));
+    const d2 = calc(d.slice(0, 12) + d1);
+    return d.endsWith(`${d1}${d2}`);
+  }
+
+  function exibirNI(bruto) {
+    const val = String(bruto ?? "").trim();
+    if (!val || val.includes("*")) return val; // vazio ou já mascarado na origem
+    const d = val.replace(/\D/g, "");
+    if (cnpjValido(d)) return d.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, "$1.$2.$3/$4-$5");
+    if (!d) return val; // texto sem número (ex.: "—")
+    return "***.***.***-**"; // CPF / CAEPF / CEI: nunca exibir
+  }
+
   function inferTipoNI(ni) {
     const digits = (ni || "").replace(/[^0-9]/g, "");
     if (ni.includes("*")) return "cpf"; // mascarado (ver gerar_dados.py)
@@ -237,7 +270,7 @@
         porCliente.set(nome, {
           id: nome,
           nome,
-          ni: r["CPF/CNPJ/CAEPF"] || "",
+          ni: exibirNI(r["CPF/CNPJ/CAEPF"]),
           tipoNI: inferTipoNI(r["CPF/CNPJ/CAEPF"] || ""),
           cidade: r["Cidade"] || "",
           estado: r["UF"] || "",
@@ -255,7 +288,10 @@
         console.warn(`Planilha: "${nome}" tem Regime Tributário divergente entre linhas ("${cliente.regimeTributario}" vs "${regimeLinha}") — confira na planilha.`);
       }
       const dep = normalizarDepartamento(r["Departamento"]);
-      if (!dep) continue;
+      // Só entram as frentes do escopo (DEPARTAMENTOS). Linhas de outros
+      // departamentos (Onvio, Kolossus) ou com nome não reconhecido são
+      // descartadas aqui, antes de qualquer cálculo.
+      if (!dep || !DEPARTAMENTOS.includes(dep)) continue;
       cliente.departamentos[dep] = {
         faseAtual: normalizarFase(r["Fase Atual"]),
         responsavel: r["Responsável"] || "",
@@ -264,7 +300,20 @@
         observacoes: r["Observações"] || "",
       };
     }
-    return Array.from(porCliente.values());
+    // Cliente que só tinha linhas fora do escopo fica sem departamento:
+    // não aparece no painel nem distorce os totais.
+    return Array.from(porCliente.values())
+      .filter((c) => Object.keys(c.departamentos).length > 0);
+  }
+
+  // Mantém só os departamentos do escopo (usado nos dados embutidos).
+  function somenteEscopo(deps) {
+    const out = {};
+    for (const [dep, track] of Object.entries(deps || {})) {
+      const d = normalizarDepartamento(dep);
+      if (DEPARTAMENTOS.includes(d)) out[d] = track;
+    }
+    return out;
   }
 
   // ------------------------------------------------------------------
@@ -275,7 +324,12 @@
     // os dados direto na página via window.__EMBEDDED_DATA__, dispensando
     // fetch — usado pelo build de snapshot standalone (ver scripts/).
     if (window.__EMBEDDED_DATA__) {
-      STATE.clientes = window.__EMBEDDED_DATA__;
+      // O build_snapshot.py embute o data/clientes.json inteiro
+      // ({versaoSchema, ..., clientes:[...]}); aceita também só a lista.
+      const emb = window.__EMBEDDED_DATA__;
+      STATE.clientes = (Array.isArray(emb) ? emb : emb.clientes || [])
+        .map((c) => ({ ...c, ni: exibirNI(c.ni), departamentos: somenteEscopo(c.departamentos) }))
+        .filter((c) => Object.keys(c.departamentos).length > 0);
       STATE.lastFetch = new Date();
       return;
     }
@@ -360,57 +414,295 @@
   }
 
   // ------------------------------------------------------------------
+  // Status agregado do CLIENTE ("Cliente no prazo?")
+  //
+  // Regra (definida com a Ananda):
+  //  - considera TODOS os departamentos do cliente, não só o filtro atual;
+  //  - se todos os departamentos aplicáveis estão em Go-live/Estabilização
+  //    → "Concluído";
+  //  - senão, vale o PIOR status entre os departamentos em andamento
+  //    (Atrasado > Atenção > Sem data definida > No prazo): um único
+  //    departamento atrasado deixa o cliente inteiro "Atrasado";
+  //  - "Sem data definida" NÃO conta como no prazo (sem data não há como
+  //    afirmar que está em dia);
+  //  - cliente 100% "Não aplicável" fica neutro.
+  // ------------------------------------------------------------------
+  const CLIENTE_STATUS = {
+    done:     { key: "done",     label: "Concluído",          icon: "✓", noPrazo: true },
+    good:     { key: "good",     label: "No prazo",           icon: "✓", noPrazo: true },
+    warning:  { key: "warning",  label: "Atenção (≤ 7 dias)", icon: "!", noPrazo: false },
+    critical: { key: "critical", label: "Atrasado",           icon: "✗", noPrazo: false },
+    neutral:  { key: "neutral",  label: "Sem data definida",  icon: "•", noPrazo: false },
+    na:       { key: "na",       label: "Não aplicável",      icon: "–", noPrazo: false },
+  };
+  const PIOR_PRIMEIRO = ["critical", "warning", "neutral", "good"];
+
+  function clienteStatus(cliente) {
+    const tracks = Object.values(cliente.departamentos || {})
+      .filter((t) => t.faseAtual !== FASE_NAO_APLICAVEL);
+    if (!tracks.length) return CLIENTE_STATUS.na;
+    const emAndamento = tracks.filter((t) => t.faseAtual !== "Go-live" && t.faseAtual !== "Estabilização");
+    if (!emAndamento.length) return CLIENTE_STATUS.done;
+    const chaves = new Set(emAndamento.map((t) => trackStatus(t).key));
+    const pior = PIOR_PRIMEIRO.find((k) => chaves.has(k)) || "neutral";
+    return CLIENTE_STATUS[pior];
+  }
+
+  function diasAtraso(track) {
+    const prevista = parseDataFlexivel(track.dataConclusaoPrevista);
+    if (!prevista) return null;
+    const hoje = new Date(todayStr() + "T00:00:00");
+    return Math.round((hoje - prevista) / 86400000);
+  }
+
+  function isConcluida(track) {
+    return track.faseAtual === "Go-live" || track.faseAtual === "Estabilização";
+  }
+
+  function pctMedio(tracks) {
+    const aplic = tracks.filter((t) => t.track.faseAtual !== FASE_NAO_APLICAVEL);
+    if (!aplic.length) return null;
+    return Math.round(100 * aplic.reduce((s, t) => s + trackProgress01(t.track), 0) / aplic.length);
+  }
+
+  // ------------------------------------------------------------------
+  // Resumo executivo (frase-síntese + semáforo geral)
+  // ------------------------------------------------------------------
+  function renderExecSummary() {
+    const tracks = allTracks();
+    const clientes = uniqueClientes(tracks);
+    const aplicaveis = clientes.filter((c) => clienteStatus(c).key !== "na");
+    const st = aplicaveis.map(clienteStatus);
+    const nAtrasados = st.filter((s) => s.key === "critical").length;
+    const nAtencao = st.filter((s) => s.key === "warning").length;
+    const nNoPrazo = st.filter((s) => s.noPrazo).length;
+    const nSemData = st.filter((s) => s.key === "neutral").length;
+    const pct = pctMedio(tracks);
+
+    // Semáforo geral: vermelho se ≥ 15% dos clientes estão atrasados;
+    // âmbar se há qualquer atraso/atenção; verde se todos no prazo ou
+    // concluídos; cinza se não há prazo suficiente para avaliar.
+    let rag = "neutral", ragLabel = "Sem base de prazo";
+    if (aplicaveis.length) {
+      if (nAtrasados / aplicaveis.length >= 0.15) { rag = "critical"; ragLabel = "Crítico"; }
+      else if (nAtrasados || nAtencao) { rag = "warning"; ragLabel = "Atenção"; }
+      else if (nNoPrazo === aplicaveis.length) { rag = "good"; ragLabel = "Em dia"; }
+    }
+
+    const porDep = DEPARTAMENTOS
+      .map((dep) => ({ dep, pct: pctMedio(allTracks({ ignoreDeptTab: true }).filter((t) => t.dep === dep)) }))
+      .filter((d) => d.pct !== null)
+      .sort((a, b) => b.pct - a.pct);
+    const lider = porDep[0], ultimo = porDep[porDep.length - 1];
+
+    const partes = [];
+    partes.push(`A migração está com <strong>${pct ?? 0}% de conclusão média</strong> em ${aplicaveis.length} cliente(s) na visão atual.`);
+    if (aplicaveis.length) {
+      partes.push(`<strong>${nNoPrazo}</strong> estão no prazo ou concluídos` +
+        (nAtrasados ? `, <strong>${nAtrasados}</strong> têm ao menos um departamento atrasado` : "") +
+        (nAtencao ? `, <strong>${nAtencao}</strong> vencem em até 7 dias` : "") +
+        (nSemData ? ` e <strong>${nSemData}</strong> ainda não têm data prevista` : "") + ".");
+    }
+    if (lider && ultimo && lider.dep !== ultimo.dep) {
+      partes.push(`Mais avançado: <strong>${escapeHtml(lider.dep)}</strong> (${lider.pct}%). Mais atrasado: <strong>${escapeHtml(ultimo.dep)}</strong> (${ultimo.pct}%).`);
+    }
+
+    const el = $("#execSummary");
+    el.dataset.rag = rag;
+    el.innerHTML = `
+      <div class="rag">
+        <span class="rag-label">Situação geral</span>
+        <span class="rag-pill ${rag}"><span class="led"></span>${ragLabel}</span>
+      </div>
+      <p class="exec-text">${partes.join(" ")}</p>
+    `;
+  }
+
+  function uniqueClientes(tracks) {
+    const m = new Map();
+    for (const t of tracks) m.set(t.cliente.id, t.cliente);
+    return Array.from(m.values());
+  }
+
+  // ------------------------------------------------------------------
   // KPIs
   // ------------------------------------------------------------------
   function renderKpis() {
     const tracks = allTracks();
-    const clientesUnicos = new Set(tracks.map((t) => t.cliente.id)).size;
+    const clientes = uniqueClientes(tracks);
     const aplicaveis = tracks.filter((t) => t.track.faseAtual !== FASE_NAO_APLICAVEL);
-    // Concluído se separa em duas etapas: Go-live (foi ao ar, ainda em
-    // acompanhamento) e Estabilização (etapa final — cliente rodando
-    // normalmente na Domínio, sem intercorrências). São cards distintos
-    // por pedido da Ananda, mesmo os dois contando como 100% na barra de
-    // progresso (ver trackProgress01).
+    // Go-live e Estabilização são cards separados por pedido da Ananda,
+    // mesmo os dois contando como 100% na barra de progresso.
     const concluidosGoLive = aplicaveis.filter((t) => t.track.faseAtual === "Go-live").length;
     const concluidosEstabilizacao = aplicaveis.filter((t) => t.track.faseAtual === "Estabilização").length;
     const naoIniciados = aplicaveis.filter((t) => t.track.faseAtual === "Não Iniciado").length;
-    const pctGeral = aplicaveis.length
-      ? Math.round(100 * aplicaveis.reduce((s, t) => s + trackProgress01(t.track), 0) / aplicaveis.length)
-      : 0;
+    const pctGeral = pctMedio(tracks) ?? 0;
+    const pctDe = (n) => aplicaveis.length ? Math.round(100 * n / aplicaveis.length) : 0;
 
-    // "Trilhas atrasadas" foi removido a pedido da Ananda pra fechar em 5
-    // cards sem espaçamento estranho no grid. O dado continua disponível —
-    // quem quiser ver atrasados usa o filtro de Status no quadro/tabela
-    // abaixo (trackStatus() continua calculando isso normalmente).
-    //
-    // Os valores de "Concluídas (Go-live)" e "Concluídas (Estabilização)"
-    // são CONTAGENS de trilhas (cliente × departamento), não porcentagem —
-    // isso já causou confusão (100 trilhas em Go-live foi lido como
-    // "100%"). O "de X trilhas aplicáveis (Y%)" no rodapé do card deixa
-    // explícito que é uma fração do total, não um percentual isolado.
-    const pctGoLive = aplicaveis.length ? Math.round(100 * concluidosGoLive / aplicaveis.length) : 0;
-    const pctEstabilizacao = aplicaveis.length ? Math.round(100 * concluidosEstabilizacao / aplicaveis.length) : 0;
+    // "Clientes no prazo" usa o status agregado do cliente (clienteStatus)
+    const cliAplic = clientes.filter((c) => clienteStatus(c).key !== "na");
+    const stCli = cliAplic.map(clienteStatus);
+    const noPrazo = stCli.filter((s) => s.noPrazo).length;
+    const algumAtrasado = stCli.some((s) => s.key === "critical");
+    const clsNoPrazo = !cliAplic.length ? "" : noPrazo === cliAplic.length ? "good" : algumAtrasado ? "critical" : "warning";
+
+    // Contagens de TRILHAS (cliente × departamento), não percentuais —
+    // o rodapé "de X trilhas (Y%)" evita a confusão "100 trilhas = 100%".
     const tiles = [
-      { label: "Clientes na visão atual", value: clientesUnicos, sub: `${aplicaveis.length} trilha(s) aplicável(is)` },
-      { label: "% concluído (médio)", value: pctGeral + "%", sub: "média ponderada pela fase de cada trilha" },
-      { label: "Concluídas (Go-live)", value: concluidosGoLive, sub: `de ${aplicaveis.length} trilhas aplicáveis (${pctGoLive}%)`, cls: concluidosGoLive > 0 ? "status-good" : "" },
-      { label: "Concluídas (Estabilização)", value: concluidosEstabilizacao, sub: `de ${aplicaveis.length} trilhas aplicáveis (${pctEstabilizacao}%) — etapa final`, cls: concluidosEstabilizacao > 0 ? "status-good" : "" },
-      { label: "Não iniciadas", value: naoIniciados, sub: "" },
+      { label: "Clientes na visão", value: clientes.length, sub: `${aplicaveis.length} trilha(s) aplicável(is)`, cls: "accent" },
+      { label: "% concluído (médio)", value: pctGeral + "%", sub: "média pela fase de cada trilha", bar: pctGeral, cls: "accent" },
+      { label: "Clientes no prazo", value: `${noPrazo}<small> / ${cliAplic.length}</small>`, sub: "todos os departamentos em dia ou concluídos", cls: clsNoPrazo },
+      { label: "Concluídas · Go-live", value: concluidosGoLive, sub: `de ${aplicaveis.length} trilhas (${pctDe(concluidosGoLive)}%)`, cls: concluidosGoLive ? "good" : "" },
+      { label: "Concluídas · Estabilização", value: concluidosEstabilizacao, sub: `de ${aplicaveis.length} trilhas (${pctDe(concluidosEstabilizacao)}%) — etapa final`, cls: concluidosEstabilizacao ? "good" : "" },
+      { label: "Não iniciadas", value: naoIniciados, sub: `de ${aplicaveis.length} trilhas (${pctDe(naoIniciados)}%)`, cls: "" },
     ];
 
     $("#kpiRow").innerHTML = tiles.map((t) => `
-      <div class="kpi-tile">
+      <div class="kpi-tile ${t.cls || ""}">
         <div class="label">${escapeHtml(t.label)}</div>
-        <div class="value ${t.cls || ""}">${t.value}</div>
+        <div class="value">${t.value}</div>
+        ${t.bar !== undefined ? `<div class="mini-track"><div class="mini-fill" style="width:${t.bar}%"></div></div>` : ""}
         <div class="sub">${escapeHtml(t.sub)}</div>
       </div>
     `).join("");
   }
 
   // ------------------------------------------------------------------
-  // Gráficos por departamento (barra horizontal, uma matiz por depto,
-  // fase transmitida por posição no eixo — nunca por 8 cores forçadas)
+  // Progresso por departamento (meters) + Riscos
   // ------------------------------------------------------------------
+  // As 3 frentes: um card por departamento com anel de % concluído,
+  // números-chave e uma faixa fina com a distribuição por fase.
+  // Sempre calculado sobre TODAS as frentes (ignora a aba selecionada),
+  // para comparar lado a lado; a frente selecionada fica destacada.
+  function renderFrentes() {
+    const base = allTracks({ ignoreDeptTab: true });
+    const sel = STATE.filters.dept;
+    $("#frentes").innerHTML = DEPARTAMENTOS.map((dep) => {
+      const tracks = base.filter((t) => t.dep === dep && t.track.faseAtual !== FASE_NAO_APLICAVEL);
+      const pct = pctMedio(tracks) ?? 0;
+      const st = (k) => tracks.filter((t) => !isConcluida(t.track) && trackStatus(t.track).key === k).length;
+      const done = tracks.filter((t) => isConcluida(t.track)).length;
+      const atras = st("critical"), vence = st("warning"), semData = st("neutral");
+      const naoIni = tracks.filter((t) => t.track.faseAtual === "Não Iniciado").length;
+      const saude = !tracks.length ? ["neutral", "Sem trilhas"]
+        : atras ? ["critical", `${atras} atrasada(s)`]
+        : vence ? ["warning", `${vence} vence(m) em 7 dias`]
+        : done === tracks.length ? ["good", "Concluída"]
+        : semData ? ["neutral", `${semData} sem data`] : ["good", "No prazo"];
+      const counts = countsPorFase(tracks);
+      const faixa = tracks.length ? FASES.map((fase, i) => counts[i]
+        ? `<span style="flex:${counts[i]}; background:${faseCorPizza(fase)}" title="${escapeHtml(`${fase}: ${counts[i]}`)}"></span>` : "").join("") : "";
+      const color = depColorVar(dep);
+      const ativo = sel === dep ? "true" : sel === "__all__" ? "" : "false";
+      return `
+        <button class="frente" data-dep="${escapeHtml(dep)}" data-active="${ativo}" style="--dep-cor:${color}"
+                title="Clique para ver só ${escapeHtml(dep)} (clique de novo para voltar à visão geral)">
+          <div class="frente-head">
+            <span class="frente-nome">${escapeHtml(dep)}</span>
+            <span class="rag-pill ${saude[0]}"><span class="led"></span>${escapeHtml(saude[1])}</span>
+          </div>
+          <div class="frente-body">
+            <div class="ring" style="--pct:${pct}" role="img" aria-label="${escapeHtml(dep)}: ${pct}% concluído">
+              <div class="ring-in"><strong>${pct}%</strong><span>concluído</span></div>
+            </div>
+            <dl class="frente-stats">
+              <div><dt>Concluídas</dt><dd>${done}<small> / ${tracks.length}</small></dd></div>
+              <div class="${atras ? "is-critical" : ""}"><dt>Atrasadas</dt><dd>${atras}</dd></div>
+              <div class="${vence ? "is-warning" : ""}"><dt>Vencem ≤ 7 dias</dt><dd>${vence}</dd></div>
+              <div><dt>Não iniciadas</dt><dd>${naoIni}</dd></div>
+            </dl>
+          </div>
+          <div class="frente-faixa" aria-hidden="true">${faixa}</div>
+        </button>`;
+    }).join("");
+    $$("#frentes .frente").forEach((b) => b.addEventListener("click", () => {
+      STATE.filters.dept = STATE.filters.dept === b.dataset.dep ? "__all__" : b.dataset.dep;
+      renderAll();
+    }));
+  }
+
+  function renderRisks() {
+    const tracks = allTracks().filter((t) => t.track.faseAtual !== FASE_NAO_APLICAVEL);
+    const abertas = tracks.filter((t) => !isConcluida(t.track));
+    const atrasadas = abertas
+      .filter((t) => trackStatus(t.track).key === "critical")
+      .map((t) => ({ ...t, dias: diasAtraso(t.track) }))
+      .sort((a, b) => b.dias - a.dias);
+    const vencendo = abertas.filter((t) => trackStatus(t.track).key === "warning");
+    const semData = abertas.filter((t) => trackStatus(t.track).key === "neutral");
+    const semResp = abertas.filter((t) => !t.track.responsavel);
+    const altaParada = abertas.filter((t) => t.track.prioridade === "Alta" && t.track.faseAtual === "Não Iniciado");
+
+    const top = (arr, fmt) => arr.slice(0, 3).map(fmt).join("; ") + (arr.length > 3 ? `; +${arr.length - 3}` : "");
+    const nomeDep = (t) => `<b>${escapeHtml(t.cliente.nome)}</b> (${escapeHtml(t.dep)})`;
+
+    const items = [
+      { n: atrasadas.length, cls: "critical", title: "Trilhas atrasadas",
+        desc: atrasadas.length ? top(atrasadas, (t) => `${nomeDep(t)} ${t.dias}d`) : "Nenhuma trilha com prazo vencido.",
+        action: { status: "critical" } },
+      { n: vencendo.length, cls: "warning", title: "Vencem em até 7 dias",
+        desc: vencendo.length ? top(vencendo, nomeDep) : "Nada vencendo nesta semana.",
+        action: { status: "warning" } },
+      { n: altaParada.length, cls: altaParada.length ? "warning" : "good", title: "Prioridade alta ainda não iniciada",
+        desc: altaParada.length ? top(altaParada, nomeDep) : "Todas as trilhas de prioridade alta já começaram.",
+        action: { prioridade: "Alta" } },
+      { n: semData.length, cls: "neutral", title: "Sem data de conclusão prevista",
+        desc: "Sem data não é possível medir prazo. Preencher na planilha.",
+        action: { status: "neutral" } },
+      { n: semResp.length, cls: "neutral", title: "Sem responsável definido",
+        desc: "Trilhas em aberto sem dono. Definir responsável na planilha.", action: null },
+    ];
+
+    $("#riskList").innerHTML = items.map((it, i) => {
+      const tag = it.action && it.n ? "button" : "div";
+      return `
+        <${tag} class="risk-item ${it.n ? it.cls : "good"}" ${tag === "button" ? `data-risk="${i}"` : ""}>
+          <div class="risk-count">${it.n}</div>
+          <div><div class="risk-title">${escapeHtml(it.title)}</div><div class="risk-desc">${it.desc}</div></div>
+          ${tag === "button" ? `<span class="risk-go">Ver →</span>` : "<span></span>"}
+        </${tag}>`;
+    }).join("");
+
+    $$("#riskList [data-risk]").forEach((b) => b.addEventListener("click", () => {
+      const a = items[+b.dataset.risk].action;
+      if (a.status !== undefined) STATE.filters.status = a.status;
+      if (a.prioridade !== undefined) STATE.filters.prioridade = a.prioridade;
+      renderAll();
+      $("#execSummary").scrollIntoView({ behavior: "smooth", block: "start" });
+    }));
+  }
+
+  // ------------------------------------------------------------------
+  // Gráficos de fase por departamento: Resumo (barra 100% empilhada),
+  // Barras (um card por departamento) e Pizza (rosca)
+  // ------------------------------------------------------------------
+  // Texto legível sobre cada cor de fase (contraste AA)
+  const FASE_TEXT_COLORS = ["#111", "#111", "#fff", "#111", "#fff", "#111"];
+
+  function countsPorFase(tracks) {
+    return FASES.map((fase) => tracks.filter((t) => t.track.faseAtual === fase).length);
+  }
+
+  function renderChartResumo(base) {
+    return DEPARTAMENTOS.map((dep) => {
+      const tracks = base.filter((t) => t.dep === dep);
+      const counts = countsPorFase(tracks);
+      const total = counts.reduce((s, c) => s + c, 0);
+      const segs = total ? FASES.map((fase, i) => {
+        if (!counts[i]) return "";
+        const w = (counts[i] / total) * 100;
+        const tip = `${dep} · ${fase}: ${counts[i]} (${Math.round(w)}%)`;
+        return `<div class="stack-seg" style="width:${w}%; background:${faseCorPizza(fase)}; color:${FASE_TEXT_COLORS[i]}" title="${escapeHtml(tip)}">${w >= 6 ? counts[i] : ""}</div>`;
+      }).join("") : `<span class="stack-empty">Nenhuma trilha aplicável</span>`;
+      return `
+        <div class="stack-row">
+          <div class="lbl"><span class="dot" style="background:${depColorVar(dep)}"></span>${escapeHtml(dep)}</div>
+          <div class="stack-bar" role="img" aria-label="${escapeHtml(dep)}: ${FASES.map((f, i) => `${f} ${counts[i]}`).join(", ")}">${segs}</div>
+          <div class="tot">${total} trilha(s)</div>
+        </div>`;
+    }).join("");
+  }
+
   function renderChartCardBars(dep, tracks, counts) {
     const max = Math.max(1, ...counts);
     const color = depColorVar(dep);
@@ -425,9 +717,7 @@
 
   function renderChartCardPie(dep, tracks, counts) {
     const total = counts.reduce((s, c) => s + c, 0);
-    if (!total) {
-      return `<div class="kcol-empty">Nenhuma trilha aplicável nesta fase/departamento</div>`;
-    }
+    if (!total) return `<div class="kcol-empty">Nenhuma trilha aplicável neste departamento</div>`;
     let acc = 0;
     const stops = FASES.map((fase, i) => {
       const from = (acc / total) * 100;
@@ -443,257 +733,103 @@
           <span class="sw" style="background:${faseCorPizza(fase)}"></span>
           <span class="pie-legend-lbl">${escapeHtml(fase)}</span>
           <span class="pie-legend-val">${counts[i]} (${pct}%)</span>
-        </div>
-      `;
+        </div>`;
     }).join("");
     return `
       <div class="pie-row">
-        <div class="pie-visual" style="background: conic-gradient(${stops});" role="img"
+        <div class="pie-visual" data-total="${total}" style="background: conic-gradient(${stops});" role="img"
              aria-label="Distribuição de ${escapeHtml(dep)} por fase: ${FASES.map((f, i) => `${f} ${counts[i]}`).join(", ")}"></div>
         <div class="pie-legend">${legend}</div>
-      </div>
-    `;
+      </div>`;
   }
 
   function renderCharts() {
+    const base = allTracks({ ignoreDeptTab: true });
     const grid = $("#chartGrid");
-    grid.innerHTML = DEPARTAMENTOS.map((dep) => {
-      const tracks = allTracks({ ignoreDeptTab: true }).filter((t) => t.dep === dep);
-      const counts = FASES.map((fase) => tracks.filter((t) => t.track.faseAtual === fase).length);
-      const color = depColorVar(dep);
-      const body = STATE.chartView === "pizza"
-        ? renderChartCardPie(dep, tracks, counts)
-        : renderChartCardBars(dep, tracks, counts);
-      return `
-        <div class="chart-card">
-          <div class="chart-head">
-            <strong style="color:${color}">${escapeHtml(dep)}</strong>
-            <span style="color:var(--text-muted); font-size:11px;">${tracks.length} cliente(s)</span>
-          </div>
-          ${body}
-        </div>
-      `;
-    }).join("");
-
-    $("#meterCol").innerHTML = DEPARTAMENTOS.map((dep) => {
-      const tracks = allTracks({ ignoreDeptTab: true }).filter((t) => t.dep === dep && t.track.faseAtual !== FASE_NAO_APLICAVEL);
-      const pct = tracks.length ? Math.round(100 * tracks.reduce((s, t) => s + trackProgress01(t.track), 0) / tracks.length) : 0;
-      const color = depColorVar(dep);
-      return `
-        <div class="meter-row">
-          <span class="dot" style="background:${color}"></span>
-          <span class="name">${escapeHtml(dep)}</span>
-          <div class="meter-track"><div class="meter-fill" style="width:${pct}%; background:${color};"></div></div>
-          <span class="pct">${pct}%</span>
-        </div>
-      `;
-    }).join("");
-  }
-
-  // ------------------------------------------------------------------
-  // Kanban
-  // ------------------------------------------------------------------
-  function renderKanban() {
-    const tracks = allTracks();
-    const cols = [...FASES, FASE_NAO_APLICAVEL];
-
-    $("#kanban").innerHTML = cols.map((fase) => {
-      const inCol = tracks.filter((t) => t.track.faseAtual === fase);
-      const cards = inCol.map((t) => {
-        const st = trackStatus(t.track);
-        const showDep = STATE.filters.dept === "__all__";
+    if (STATE.chartView === "resumo") {
+      grid.className = "";
+      grid.innerHTML = renderChartResumo(base);
+    } else {
+      grid.className = "chart-grid";
+      grid.innerHTML = DEPARTAMENTOS.map((dep) => {
+        const tracks = base.filter((t) => t.dep === dep);
+        const counts = countsPorFase(tracks);
+        const body = STATE.chartView === "pizza"
+          ? renderChartCardPie(dep, tracks, counts)
+          : renderChartCardBars(dep, tracks, counts);
         return `
-          <button class="card" data-dep="${escapeHtml(t.dep)}" data-cliente="${escapeHtml(t.cliente.id)}" data-dep-key="${escapeHtml(t.dep)}">
-            <div class="cname">${escapeHtml(t.cliente.nome)}</div>
-            <div class="cmeta">${escapeHtml(fmtCidadeUF(t.cliente.cidade, t.cliente.estado))} · ${escapeHtml(t.track.responsavel || "sem responsável")}</div>
-            <div class="cfoot">
-              ${showDep ? `<span class="cdep" style="color:${depColorVar(t.dep)}">${escapeHtml(t.dep)}</span>` : "<span></span>"}
-              <span class="badge status-${st.cls || st.key}">${escapeHtml(st.label)}</span>
+          <div class="chart-card">
+            <div class="chart-head">
+              <strong style="color:${depColorVar(dep)}">${escapeHtml(dep)}</strong>
+              <span style="color:var(--text-muted); font-size:11px;">${tracks.length} trilha(s)</span>
             </div>
-          </button>
-        `;
-      }).join("") || `<div class="kcol-empty">Nenhum cliente nesta fase</div>`;
-
-      return `
-        <div class="kcol">
-          <div class="kcol-head">
-            <span class="t">${escapeHtml(fase)}</span>
-            <span class="n">${inCol.length}</span>
-          </div>
-          <div class="kcol-body">${cards}</div>
-        </div>
-      `;
-    }).join("");
-
-    $$("#kanban .card").forEach((btn) => {
-      btn.addEventListener("click", () => openDetailModal(btn.dataset.cliente, btn.dataset.depKey));
-    });
+            ${body}
+          </div>`;
+      }).join("");
+    }
+    // Legenda das fases (só onde a cor representa fase)
+    $("#chartLegend").innerHTML = STATE.chartView === "barras" ? "" :
+      FASES.map((f) => `<span><span class="sw" style="background:${faseCorPizza(f)}"></span>${escapeHtml(f)}</span>`).join("");
   }
 
   // ------------------------------------------------------------------
-  // Tabela completa (twin acessível do Kanban/gráficos)
+  // Filtros: opções dos selects, abas de departamento e chips ativos
   // ------------------------------------------------------------------
-  const TABLE_COLS = [
-    { key: "nome", label: "Cliente" },
-    { key: "ni", label: "CPF/CNPJ/CAEPF" },
-    { key: "cidade", label: "Cidade/UF" },
-    { key: "regime", label: "Regime Tributário" },
-    { key: "dep", label: "Departamento" },
-    { key: "faseAtual", label: "Fase" },
-    { key: "status", label: "Status" },
-    { key: "responsavel", label: "Responsável" },
-    { key: "prioridade", label: "Prioridade" },
-    { key: "dataConclusaoPrevista", label: "Previsão conclusão" },
+  const STATUS_OPCOES = [
+    ["good", "No prazo / Concluído"], ["warning", "Atenção (≤ 7 dias)"], ["critical", "Atrasado"],
+    ["neutral", "Sem data definida"], ["na", "Não aplicável"],
   ];
 
-  function tableRows() {
-    return allTracks().map((t) => {
-      const st = trackStatus(t.track);
-      return {
-        nome: t.cliente.nome,
-        ni: t.cliente.ni,
-        cidade: fmtCidadeUF(t.cliente.cidade, t.cliente.estado),
-        regime: t.cliente.regimeTributario || "—",
-        dep: t.dep,
-        faseAtual: t.track.faseAtual,
-        status: st.label,
-        statusKey: st.cls || st.key,
-        responsavel: t.track.responsavel || "—",
-        prioridade: t.track.prioridade || "—",
-        dataConclusaoPrevista: t.track.dataConclusaoPrevista,
-        _clienteId: t.cliente.id,
-        _dep: t.dep,
-      };
-    });
+  function fillSelect(sel, placeholder, opcoes, valorAtual) {
+    sel.innerHTML = `<option value="">${escapeHtml(placeholder)}</option>` +
+      opcoes.map(([v, l]) => `<option value="${escapeHtml(v)}">${escapeHtml(l)}</option>`).join("");
+    // Reaplica a seleção: antes, recriar as opções a cada filtro fazia o
+    // select voltar visualmente para "Todas…" com o filtro ainda ativo.
+    sel.value = valorAtual || "";
   }
 
-  function renderTable() {
-    let rows = tableRows();
-    const { col, dir } = STATE.tableSort;
-    rows.sort((a, b) => {
-      const av = a[col] ?? "", bv = b[col] ?? "";
-      return av > bv ? dir : av < bv ? -dir : 0;
-    });
-
-    $("#dataTable thead").innerHTML = `<tr>${TABLE_COLS.map((c) =>
-      `<th data-col="${c.key}">${escapeHtml(c.label)}${STATE.tableSort.col === c.key ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`
-    ).join("")}</tr>`;
-
-    $("#dataTable tbody").innerHTML = rows.map((r) => `
-      <tr data-cliente="${escapeHtml(r._clienteId)}" data-dep="${escapeHtml(r._dep)}">
-        <td>${escapeHtml(r.nome)}</td>
-        <td>${escapeHtml(r.ni)}</td>
-        <td>${escapeHtml(r.cidade)}</td>
-        <td>${escapeHtml(r.regime)}</td>
-        <td style="color:${depColorVar(r.dep)}">${escapeHtml(r.dep)}</td>
-        <td>${escapeHtml(r.faseAtual)}</td>
-        <td><span class="badge status-${r.statusKey}">${escapeHtml(r.status)}</span></td>
-        <td>${escapeHtml(r.responsavel)}</td>
-        <td>${escapeHtml(r.prioridade)}</td>
-        <td>${fmtDateBR(r.dataConclusaoPrevista)}</td>
-      </tr>
-    `).join("");
-
-    $$("#dataTable thead th").forEach((th) => th.addEventListener("click", () => {
-      const c = th.dataset.col;
-      STATE.tableSort.dir = STATE.tableSort.col === c ? -STATE.tableSort.dir : 1;
-      STATE.tableSort.col = c;
-      renderTable();
-    }));
-    $$("#dataTable tbody tr").forEach((tr) => tr.addEventListener("click", () => openDetailModal(tr.dataset.cliente, tr.dataset.dep)));
-  }
-
-  // ------------------------------------------------------------------
-  // Filtros / opções de select dinâmicas
-  // ------------------------------------------------------------------
   function populateFilterOptions() {
-    // .filter(Boolean) exclui cidade em branco (~27 propriedades rurais
-    // importadas da Domínio sem endereço preenchido) — sem isso, o dropdown
-    // mostrava uma segunda opção em branco idêntica visualmente a "Todas as
-    // cidades" (mesmo value=""), mas listada como cidade separada.
+    const f = STATE.filters;
+    // .filter(Boolean) exclui cidade em branco (~27 propriedades rurais sem endereço)
     const cidades = [...new Set(STATE.clientes.map((c) => c.cidade).filter(Boolean))].sort();
-    $("#fCidade").innerHTML = `<option value="">Todas as cidades</option>` +
-      cidades.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
-
-    $("#fPrioridade").innerHTML = `<option value="">Todas as prioridades</option>` +
-      PRIORIDADES.map((p) => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`).join("");
-
-    $("#fStatus").innerHTML = `<option value="">Todos os status</option>` + [
-      ["good", "No prazo / Concluído"], ["warning", "Atenção"], ["critical", "Atrasado"],
-      ["neutral", "Sem data definida"], ["na", "Não aplicável"],
-    ].map(([v, l]) => `<option value="${v}">${escapeHtml(l)}</option>`).join("");
+    fillSelect($("#fCidade"), "Todas as cidades", cidades.map((c) => [c, c]), f.cidade);
+    fillSelect($("#fPrioridade"), "Todas as prioridades", PRIORIDADES.map((p) => [p, p]), f.prioridade);
+    fillSelect($("#fStatus"), "Todos os status", STATUS_OPCOES, f.status);
+    fillSelect($("#fRegime"), "Todos os regimes", REGIMES.map((r) => [r, r]), f.regime === "__all__" ? "" : f.regime);
 
     $("#depTabs").innerHTML = ["__all__", ...DEPARTAMENTOS].map((d) => `
-      <button class="dep-tab" data-dep="${escapeHtml(d)}" data-active="${STATE.filters.dept === d}">
-        ${d === "__all__" ? "Visão Geral" : escapeHtml(d)}
+      <button data-dep="${escapeHtml(d)}" data-active="${f.dept === d}" role="tab" aria-selected="${f.dept === d}">
+        ${d === "__all__" ? "Visão geral" : `<span class="dot" style="background:${depColorVar(d)}"></span>${escapeHtml(d)}`}
       </button>
     `).join("");
-    $$("#depTabs .dep-tab").forEach((b) => b.addEventListener("click", () => {
+    $$("#depTabs button").forEach((b) => b.addEventListener("click", () => {
       STATE.filters.dept = b.dataset.dep;
       renderAll();
     }));
-
-    $("#regimeTabs").innerHTML = ["__all__", ...REGIMES].map((r) => `
-      <button class="regime-tab" data-regime="${escapeHtml(r)}" data-active="${STATE.filters.regime === r}">
-        ${r === "__all__" ? "Todos os regimes" : escapeHtml(r)}
-      </button>
-    `).join("");
-    $$("#regimeTabs .regime-tab").forEach((b) => b.addEventListener("click", () => {
-      STATE.filters.regime = b.dataset.regime;
-      renderAll();
-    }));
   }
 
-  // ------------------------------------------------------------------
-  // Modal de detalhe (somente leitura — editar é sempre na planilha)
-  // ------------------------------------------------------------------
-  function openDetailModal(clienteId, dep) {
-    const cliente = STATE.clientes.find((c) => c.id === clienteId);
-    if (!cliente) return;
-    const track = cliente.departamentos[dep];
-    if (!track) return;
+  function renderActiveChips() {
+    const f = STATE.filters;
+    const chips = [];
+    if (f.dept !== "__all__") chips.push(["dept", `Departamento: ${f.dept}`]);
+    if (f.regime !== "__all__") chips.push(["regime", `Regime: ${f.regime}`]);
+    if (f.search) chips.push(["search", `Busca: "${f.search}"`]);
+    if (f.cidade) chips.push(["cidade", `Cidade: ${f.cidade}`]);
+    if (f.prioridade) chips.push(["prioridade", `Prioridade: ${f.prioridade}`]);
+    if (f.status) chips.push(["status", `Status: ${(STATUS_OPCOES.find(([v]) => v === f.status) || [, f.status])[1]}`]);
 
-    const st = trackStatus(track);
-    const cfg = window.APP_CONFIG || {};
-    const sheetUrl = cfg.sheetEditUrl || cfg.sheetCsvUrl || "#";
-
-    $("#modalRoot").innerHTML = `
-      <div class="modal-backdrop" id="modalBackdrop">
-        <div class="modal">
-          <h3>${escapeHtml(cliente.nome)}</h3>
-          <div class="modal-sub" style="color:${depColorVar(dep)}">${escapeHtml(dep)} · ${escapeHtml(cliente.ni)} · ${escapeHtml(fmtCidadeUF(cliente.cidade, cliente.estado))}${cliente.regimeTributario ? " · " + escapeHtml(cliente.regimeTributario) : ""}</div>
-
-          <div class="field-row">
-            <div class="field"><label>Fase atual</label><div>${escapeHtml(track.faseAtual)}</div></div>
-            <div class="field"><label>Status</label><div><span class="badge status-${st.cls || st.key}">${escapeHtml(st.label)}</span></div></div>
-          </div>
-          <div class="field-row">
-            <div class="field"><label>Responsável</label><div>${escapeHtml(track.responsavel || "—")}</div></div>
-            <div class="field"><label>Prioridade</label><div>${escapeHtml(track.prioridade || "—")}</div></div>
-          </div>
-          <div class="field"><label>Conclusão prevista</label><div>${fmtDateBR(track.dataConclusaoPrevista)}</div></div>
-          <div class="field"><label>Observações / bloqueios</label><div>${escapeHtml(track.observacoes) || "—"}</div></div>
-
-          <div class="modal-actions">
-            <button class="ghost" id="mCancel">Fechar</button>
-            <a class="primary" style="text-decoration:none; display:inline-block;" href="${escapeHtml(sheetUrl)}" target="_blank" rel="noopener">Editar na planilha ↗</a>
-          </div>
-          <div class="modal-sub" style="margin-top:12px;">
-            Para mudar a fase, responsável, datas ou observações, edite direto na planilha
-            (use Ctrl+F e busque por "${escapeHtml(cliente.nome)}"). O painel atualiza sozinho
-            na próxima abertura. Histórico de alterações: menu Arquivo → Histórico de versões, na planilha.
-          </div>
-        </div>
-      </div>
-    `;
-
-    $("#mCancel").addEventListener("click", closeModal);
-    $("#modalBackdrop").addEventListener("click", (e) => { if (e.target.id === "modalBackdrop") closeModal(); });
+    $("#activeChips").innerHTML = chips.map(([k, l]) =>
+      `<span class="chip">${escapeHtml(l)}<button data-chip="${k}" aria-label="Remover filtro ${escapeHtml(l)}">✕</button></span>`).join("");
+    $("#btnClear").classList.toggle("hidden", !chips.length);
+    $$("#activeChips [data-chip]").forEach((b) => b.addEventListener("click", () => limparFiltro(b.dataset.chip)));
   }
 
-  function closeModal() {
-    $("#modalRoot").innerHTML = "";
-    STATE.detail = null;
+  function limparFiltro(k) {
+    const padrao = { dept: "__all__", regime: "__all__", search: "", cidade: "", prioridade: "", status: "" };
+    if (k) STATE.filters[k] = padrao[k];
+    else Object.assign(STATE.filters, padrao);
+    if (!k || k === "search") $("#search").value = "";
+    renderAll();
   }
 
   // ------------------------------------------------------------------
@@ -724,15 +860,13 @@
 
   function renderAll() {
     populateFilterOptions();
+    renderActiveChips();
+    renderExecSummary();
     renderKpis();
+    renderFrentes();
+    renderRisks();
     renderCharts();
-    if (!STATE.boardCollapsed) {
-      if (STATE.view === "kanban") { renderKanban(); }
-      else { renderTable(); }
-    }
-    $("#kanbanWrap").classList.toggle("hidden", STATE.boardCollapsed || STATE.view !== "kanban");
-    $("#tableWrap").classList.toggle("hidden", STATE.boardCollapsed || STATE.view !== "tabela");
-    $("#btnToggleBoard").textContent = STATE.boardCollapsed ? "▸ Mostrar quadro" : "▾ Minimizar";
+    setChartViewButtons();
     const atualizado = STATE.lastFetch ? fmtDateTimeBR(STATE.lastFetch) : "—";
     $("#headerMeta").textContent = `Fonte: Google Sheets · atualizado em ${atualizado} · ${STATE.clientes.length} clientes`;
   }
@@ -748,24 +882,28 @@
   }
 
   function wireStaticControls() {
-    $("#search").addEventListener("input", (e) => { STATE.filters.search = e.target.value; renderAll(); });
+    let debounce;
+    $("#search").addEventListener("input", (e) => {
+      clearTimeout(debounce);
+      debounce = setTimeout(() => { STATE.filters.search = e.target.value; renderAll(); }, 150);
+    });
     $("#fCidade").addEventListener("change", (e) => { STATE.filters.cidade = e.target.value; renderAll(); });
     $("#fPrioridade").addEventListener("change", (e) => { STATE.filters.prioridade = e.target.value; renderAll(); });
     $("#fStatus").addEventListener("change", (e) => { STATE.filters.status = e.target.value; renderAll(); });
+    $("#fRegime").addEventListener("change", (e) => { STATE.filters.regime = e.target.value || "__all__"; renderAll(); });
+    $("#btnClear").addEventListener("click", () => limparFiltro());
 
-    $("#viewKanban").addEventListener("click", () => { STATE.view = "kanban"; setViewButtons(); renderAll(); });
-    $("#viewTabela").addEventListener("click", () => { STATE.view = "tabela"; setViewButtons(); renderAll(); });
-
-    $("#btnToggleBoard").addEventListener("click", () => {
-      STATE.boardCollapsed = !STATE.boardCollapsed;
-      try { localStorage.setItem("painelBoardCollapsed", STATE.boardCollapsed ? "1" : "0"); } catch (e) {}
-      renderAll();
+    ["Resumo", "Barras", "Pizza"].forEach((v) => {
+      $("#viewChart" + v).addEventListener("click", () => {
+        STATE.chartView = v.toLowerCase();
+        try { localStorage.setItem("painelChartView", STATE.chartView); } catch (e) {}
+        setChartViewButtons();
+        renderCharts();
+      });
     });
 
-    $("#viewChartBarras").addEventListener("click", () => { STATE.chartView = "barras"; setChartViewButtons(); renderCharts(); });
-    $("#viewChartPizza").addEventListener("click", () => { STATE.chartView = "pizza"; setChartViewButtons(); renderCharts(); });
-
     $("#btnExport").addEventListener("click", exportJson);
+    $("#btnPrint").addEventListener("click", () => window.print());
     $("#btnRefresh").addEventListener("click", () => refresh());
 
     $("#themeToggle").addEventListener("click", () => {
@@ -777,29 +915,28 @@
     });
   }
 
-  function setViewButtons() {
-    $("#viewKanban").classList.toggle("primary", STATE.view === "kanban");
-    $("#viewTabela").classList.toggle("primary", STATE.view === "tabela");
-  }
-
   function setChartViewButtons() {
-    $("#viewChartBarras").classList.toggle("primary", STATE.chartView === "barras");
-    $("#viewChartPizza").classList.toggle("primary", STATE.chartView === "pizza");
+    ["resumo", "barras", "pizza"].forEach((v) => {
+      $("#viewChart" + v[0].toUpperCase() + v.slice(1)).setAttribute("aria-pressed", STATE.chartView === v);
+    });
   }
 
   async function init() {
     try {
-      STATE.boardCollapsed = localStorage.getItem("painelBoardCollapsed") === "1";
-    } catch (e) { /* localStorage indisponível — mantém expandido por padrão */ }
+      const cv = localStorage.getItem("painelChartView");
+      if (["resumo", "barras", "pizza"].includes(cv)) STATE.chartView = cv;
+    } catch (e) { /* localStorage indisponível — usa os padrões */ }
     try {
       await loadData();
     } catch (e) {
-      $("#app").innerHTML = `<div class="wrap"><p style="color:var(--status-critical)">Erro ao carregar dados: ${escapeHtml(e.message)}</p></div>`;
+      $("#app").innerHTML = `<div class="load-error"><strong>Erro ao carregar dados.</strong><br>${escapeHtml(e.message)}</div>`;
       return;
     }
+    const cfg = window.APP_CONFIG || {};
+    const linkPlanilha = cfg.sheetEditUrl || cfg.sheetCsvUrl;
+    if (linkPlanilha) $("#btnSheet").href = linkPlanilha;
+    else $("#btnSheet").classList.add("hidden");
     wireStaticControls();
-    setViewButtons();
-    setChartViewButtons();
     renderAll();
   }
 
