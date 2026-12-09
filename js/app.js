@@ -172,22 +172,21 @@
     return "var(--text-muted)";
   }
 
-  // Paleta categórica para o gráfico de pizza (fase por posição de cor, não
-  // por matiz sequencial): baseada na paleta Okabe-Ito, validada para
-  // daltonismo (protanopia/deuteranopia/tritanopia) — diferente da rampa de
-  // azul só que reprovava com muitos degraus. Mesmo assim, a fase nunca fica
-  // só na cor: toda fatia tem rótulo com texto + contagem na legenda ao lado.
-  const FASE_PIE_COLORS = [
-    "#9a9a9a", // Não Iniciado
-    "#56B4E9", // Parametrização
-    "#0072B2", // Migração de Dados
-    "#E69F00", // Testes/Homologação
-    "#009E73", // Go-live
-    "#CC79A7", // Estabilização
-  ];
-  function faseCorPizza(fase) {
+  // Cor das FASES (09/12/2026, pedido da Ananda: "uma cor para cada
+  // módulo"): cada frente usa SÓ a sua cor, em tons do mais claro (fase
+  // inicial) ao mais forte (fase final). "Não Iniciado" é cinza neutro.
+  // Como as fases são ordenadas, a rampa de tom é a leitura natural; a fase
+  // continua sempre identificada por texto, posição e contagem.
+  const FASE_TOM = [0, 22, 40, 58, 78, 100]; // % da cor da frente, por fase
+  function faseCor(fase, dep) {
     const i = FASES.indexOf(fase);
-    return i >= 0 ? FASE_PIE_COLORS[i % FASE_PIE_COLORS.length] : "#9a9a9a";
+    if (i <= 0) return "var(--fase-0)";
+    const base = dep ? depColorVar(dep) : "var(--text-secondary)";
+    return `color-mix(in srgb, ${base} ${FASE_TOM[i]}%, var(--fase-0))`;
+  }
+  // Texto sobre o segmento: escuro nos tons claros, branco nos fortes.
+  function faseTexto(fase) {
+    return FASES.indexOf(fase) >= 3 ? "#fff" : "var(--text-primary)";
   }
 
   // ------------------------------------------------------------------
@@ -544,16 +543,16 @@
     const stCli = cliAplic.map(clienteStatus);
     const noPrazo = stCli.filter((s) => s.noPrazo).length;
     const algumAtrasado = stCli.some((s) => s.key === "critical");
-    const clsNoPrazo = !cliAplic.length ? "" : noPrazo === cliAplic.length ? "good" : algumAtrasado ? "critical" : "warning";
+    const clsNoPrazo = algumAtrasado ? "critical" : "";
 
     // Contagens de TRILHAS (cliente × departamento), não percentuais —
     // o rodapé "de X trilhas (Y%)" evita a confusão "100 trilhas = 100%".
     const tiles = [
-      { label: "Clientes na visão", value: clientes.length, sub: `${aplicaveis.length} trilha(s) aplicável(is)`, cls: "accent" },
-      { label: "% concluído (médio)", value: pctGeral + "%", sub: "média pela fase de cada trilha", bar: pctGeral, cls: "accent" },
+      { label: "Clientes na visão", value: clientes.length, sub: `${aplicaveis.length} trilha(s) aplicável(is)`, cls: "" },
+      { label: "% concluído (médio)", value: pctGeral + "%", sub: "média pela fase de cada trilha", bar: pctGeral, cls: "" },
       { label: "Clientes no prazo", value: `${noPrazo}<small> / ${cliAplic.length}</small>`, sub: "todos os departamentos em dia ou concluídos", cls: clsNoPrazo },
-      { label: "Concluídas · Go-live", value: concluidosGoLive, sub: `de ${aplicaveis.length} trilhas (${pctDe(concluidosGoLive)}%)`, cls: concluidosGoLive ? "good" : "" },
-      { label: "Concluídas · Estabilização", value: concluidosEstabilizacao, sub: `de ${aplicaveis.length} trilhas (${pctDe(concluidosEstabilizacao)}%) — etapa final`, cls: concluidosEstabilizacao ? "good" : "" },
+      { label: "Concluídas · Go-live", value: concluidosGoLive, sub: `de ${aplicaveis.length} trilhas (${pctDe(concluidosGoLive)}%)`, cls: "" },
+      { label: "Concluídas · Estabilização", value: concluidosEstabilizacao, sub: `de ${aplicaveis.length} trilhas (${pctDe(concluidosEstabilizacao)}%) — etapa final`, cls: "" },
       { label: "Não iniciadas", value: naoIniciados, sub: `de ${aplicaveis.length} trilhas (${pctDe(naoIniciados)}%)`, cls: "" },
     ];
 
@@ -591,7 +590,7 @@
         : semData ? ["neutral", `${semData} sem data`] : ["good", "No prazo"];
       const counts = countsPorFase(tracks);
       const faixa = tracks.length ? FASES.map((fase, i) => counts[i]
-        ? `<span style="flex:${counts[i]}; background:${faseCorPizza(fase)}" title="${escapeHtml(`${fase}: ${counts[i]}`)}"></span>` : "").join("") : "";
+        ? `<span style="flex:${counts[i]}; background:${faseCor(fase, dep)}" title="${escapeHtml(`${fase}: ${counts[i]}`)}"></span>` : "").join("") : "";
       const color = depColorVar(dep);
       const ativo = sel === dep ? "true" : sel === "__all__" ? "" : "false";
       return `
@@ -608,7 +607,7 @@
             <dl class="frente-stats">
               <div><dt>Concluídas</dt><dd>${done}<small> / ${tracks.length}</small></dd></div>
               <div class="${atras ? "is-critical" : ""}"><dt>Atrasadas</dt><dd>${atras}</dd></div>
-              <div class="${vence ? "is-warning" : ""}"><dt>Vencem ≤ 7 dias</dt><dd>${vence}</dd></div>
+              <div><dt>Vencem ≤ 7 dias</dt><dd>${vence}</dd></div>
               <div><dt>Não iniciadas</dt><dd>${naoIni}</dd></div>
             </dl>
           </div>
@@ -676,8 +675,6 @@
   // Gráficos de fase por departamento: Resumo (barra 100% empilhada),
   // Barras (um card por departamento) e Pizza (rosca)
   // ------------------------------------------------------------------
-  // Texto legível sobre cada cor de fase (contraste AA)
-  const FASE_TEXT_COLORS = ["#111", "#111", "#fff", "#111", "#fff", "#111"];
 
   function countsPorFase(tracks) {
     return FASES.map((fase) => tracks.filter((t) => t.track.faseAtual === fase).length);
@@ -692,7 +689,7 @@
         if (!counts[i]) return "";
         const w = (counts[i] / total) * 100;
         const tip = `${dep} · ${fase}: ${counts[i]} (${Math.round(w)}%)`;
-        return `<div class="stack-seg" style="width:${w}%; background:${faseCorPizza(fase)}; color:${FASE_TEXT_COLORS[i]}" title="${escapeHtml(tip)}">${w >= 6 ? counts[i] : ""}</div>`;
+        return `<div class="stack-seg" style="width:${w}%; background:${faseCor(fase, dep)}; color:${faseTexto(fase)}" title="${escapeHtml(tip)}">${w >= 6 ? counts[i] : ""}</div>`;
       }).join("") : `<span class="stack-empty">Nenhuma trilha aplicável</span>`;
       return `
         <div class="stack-row">
@@ -723,14 +720,14 @@
       const from = (acc / total) * 100;
       acc += counts[i];
       const to = (acc / total) * 100;
-      return `${faseCorPizza(fase)} ${from}% ${to}%`;
+      return `${faseCor(fase, dep)} ${from}% ${to}%`;
     }).join(", ");
     const legend = FASES.map((fase, i) => {
       if (!counts[i]) return "";
       const pct = Math.round((counts[i] / total) * 100);
       return `
         <div class="pie-legend-row">
-          <span class="sw" style="background:${faseCorPizza(fase)}"></span>
+          <span class="sw" style="background:${faseCor(fase, dep)}"></span>
           <span class="pie-legend-lbl">${escapeHtml(fase)}</span>
           <span class="pie-legend-val">${counts[i]} (${pct}%)</span>
         </div>`;
@@ -760,16 +757,17 @@
         return `
           <div class="chart-card">
             <div class="chart-head">
-              <strong style="color:${depColorVar(dep)}">${escapeHtml(dep)}</strong>
+              <strong><span class="dot" style="background:${depColorVar(dep)}"></span>${escapeHtml(dep)}</strong>
               <span style="color:var(--text-muted); font-size:11px;">${tracks.length} trilha(s)</span>
             </div>
             ${body}
           </div>`;
       }).join("");
     }
-    // Legenda das fases (só onde a cor representa fase)
+    // Legenda das fases em tons neutros (cada frente aplica a própria cor)
     $("#chartLegend").innerHTML = STATE.chartView === "barras" ? "" :
-      FASES.map((f) => `<span><span class="sw" style="background:${faseCorPizza(f)}"></span>${escapeHtml(f)}</span>`).join("");
+      FASES.map((f) => `<span><span class="sw" style="background:${faseCor(f)}"></span>${escapeHtml(f)}</span>`).join("") +
+      `<span class="legend-note">Tom mais forte = fase mais avançada</span>`;
   }
 
   // ------------------------------------------------------------------
